@@ -126,103 +126,113 @@ def create_app(data_dir: str | Path | None = None) -> Flask:
                 data.get("wait_timeout_ms"), "wait_timeout_ms", minimum=50, maximum=30000
             )
 
-        # 路由（切换中可能短等；超时抛 SwitchBusy -> 503，且尚未入账）
-        shard_name, route_meta = manager.route_report(entry, policy, wait_timeout_ms)
+        # 路由（切换中可能短等；超时抛 SwitchBusy -> 503，且尚未入账）。
+        # ticket 覆盖“路由决策 -> 事务提交”整段窗口，切换合并前会排空
+        # 目标分片上的在途令牌，杜绝旧库迟到写入漏并。
+        shard_name, route_meta, ticket = manager.route_report(entry, policy, wait_timeout_ms)
 
-        # 跨片幂等：同一 event_id 已入账则只返回确认，不再插入。
-        existing = store.find_event_across(event_id)
-        if existing is not None:
-            if existing["artifact"] != artifact or int(existing["bytes"]) != byte_count:
-                raise ConflictError(
-                    f"event_id {event_id} 已以不同载荷入账："
-                    f"{existing['artifact']} / {existing['bytes']}B "
-                    f"（本次 {artifact} / {byte_count}B）。幂等重放必须使用相同载荷。"
-                )
+        try:
+            # 跨片幂等：同一 event_id 已入账则只返回确认，不再插入。
+            existing = store.find_event_across(event_id)
+            if existing is not None:
+                if existing["artifact"] != artifact or int(existing["bytes"]) != byte_count:
+                    raise ConflictError(
+                        f"event_id {event_id} 已以不同载荷入账："
+                        f"{existing['artifact']} / {existing['bytes']}B "
+                        f"（本次 {artifact} / {byte_count}B）。幂等重放必须使用相同载荷。"
+                    )
+                return jsonify(
+                    {
+                        "ok": True,
+                        "accounted": True,
+                        "duplicate": True,
+                        "event_id": event_id,
+                        "artifact": artifact,
+                        "bytes": byte_count,
+                        "entry": entry,
+                        "routed_to": existing["_shard"],
+                        **route_meta,
+                        "message": "同一 event_id 已入账，本次为重放，未重复计数",
+                    }
+                ), 200
+
+            outcome, row = store.shards[shard_name].insert(
+                event_id=event_id,
+                artifact=artifact,
+                byte_count=byte_count,
+                note=note,
+                client_ts=client_ts,
+                entry=entry,
+            )
+            if outcome == "duplicate" and row is not None:
+                if row["artifact"] != artifact or int(row["bytes"]) != byte_count:
+                    raise ConflictError(f"event_id {event_id} 已存在且载荷不一致")
+                return jsonify(
+                    {
+                        "ok": True,
+                        "accounted": True,
+                        "duplicate": True,
+                        "event_id": event_id,
+                        "routed_to": shard_name,
+                        **route_meta,
+                        "message": "并发重放命中已入账记录，未重复计数",
+                    }
+                ), 200
+
             return jsonify(
                 {
                     "ok": True,
                     "accounted": True,
-                    "duplicate": True,
+                    "duplicate": False,
                     "event_id": event_id,
                     "artifact": artifact,
                     "bytes": byte_count,
                     "entry": entry,
-                    "routed_to": existing["_shard"],
-                    **route_meta,
-                    "message": "同一 event_id 已入账，本次为重放，未重复计数",
-                }
-            ), 200
-
-        outcome, row = store.shards[shard_name].insert(
-            event_id=event_id,
-            artifact=artifact,
-            byte_count=byte_count,
-            note=note,
-            client_ts=client_ts,
-            entry=entry,
-        )
-        if outcome == "duplicate" and row is not None:
-            if row["artifact"] != artifact or int(row["bytes"]) != byte_count:
-                raise ConflictError(f"event_id {event_id} 已存在且载荷不一致")
-            return jsonify(
-                {
-                    "ok": True,
-                    "accounted": True,
-                    "duplicate": True,
-                    "event_id": event_id,
                     "routed_to": shard_name,
+                    "committed": True,
                     **route_meta,
-                    "message": "并发重放命中已入账记录，未重复计数",
                 }
-            ), 200
-
-        return jsonify(
-            {
-                "ok": True,
-                "accounted": True,
-                "duplicate": False,
-                "event_id": event_id,
-                "artifact": artifact,
-                "bytes": byte_count,
-                "entry": entry,
-                "routed_to": shard_name,
-                "committed": True,
-                **route_meta,
-            }
-        ), 201
+            ), 201
+        finally:
+            ticket.release()
 
     # ---------------------------------------------------------------- query
     @app.get("/api/totals")
     def get_totals():
         artifact = request.args.get("artifact", "").strip()
-        result = manager.store.federated_totals(manager.readable_shard_names())
-        if artifact:
-            match = next(
-                (a for a in result["artifacts"] if a["artifact"] == artifact), None
-            )
-            payload: dict[str, Any] = {
-                "ok": True,
-                "artifact": artifact,
-                "found": match is not None,
-                "total_bytes": match["total_bytes"] if match else 0,
-                "unique_events": match["unique_events"] if match else 0,
-                "by_entry": match["by_entry"] if match else None,
-                "duplicates_collapsed": result["duplicates_collapsed"],
-                "conflicts": result["conflicts"],
-                "read_shards": result["read_shards"],
-            }
-            return jsonify(payload)
-        return jsonify({"ok": True, **result})
+        # 读租约覆盖“选分片 -> 逐片读完”全程：与 detach 移库互斥，
+        # 保证查询不会读到一半时另一片被移走，且查询开始前已提交的
+        # 增量全部进入本次去重汇总（每笔只计一次）。
+        with manager.read_lease():
+            result = manager.store.federated_totals(manager.readable_shard_names())
+            if artifact:
+                match = next(
+                    (a for a in result["artifacts"] if a["artifact"] == artifact), None
+                )
+                payload: dict[str, Any] = {
+                    "ok": True,
+                    "artifact": artifact,
+                    "found": match is not None,
+                    "total_bytes": match["total_bytes"] if match else 0,
+                    "unique_events": match["unique_events"] if match else 0,
+                    "by_entry": match["by_entry"] if match else None,
+                    "duplicates_collapsed": result["duplicates_collapsed"],
+                    "conflicts": result["conflicts"],
+                    "read_shards": result["read_shards"],
+                }
+                return jsonify(payload)
+            return jsonify({"ok": True, **result})
 
     @app.get("/api/increments")
     def list_increments():
         artifact = request.args.get("artifact", "").strip()
         limit = _as_int(request.args.get("limit", 50), "limit", minimum=1, maximum=500)
         rows: list[dict[str, Any]] = []
-        for name in manager.readable_shard_names():
-            for row in store.shards[name].all_rows():
-                row["physical_shard"] = name
-                rows.append(row)
+        with manager.read_lease():
+            for name in manager.readable_shard_names():
+                for row in store.shards[name].all_rows():
+                    row["physical_shard"] = name
+                    rows.append(row)
         if artifact:
             rows = [r for r in rows if r["artifact"] == artifact]
         rows.sort(key=lambda r: (r.get("created_at", ""), int(r.get("_rowid", 0))), reverse=True)
@@ -288,13 +298,15 @@ def create_app(data_dir: str | Path | None = None) -> Flask:
             entry = SHARD_NAMES[i % 2]
             event_id = f"evt-seed-{i+1:03d}-{batch}"
             # 重置后重复 seed 时用固定 ID 触发幂等，不会重复计数。
-            outcome, _ = store.shards[entry].insert(
-                event_id=event_id,
-                artifact=artifact,
-                byte_count=base + rng.randint(-50_000, 50_000),
-                note="示例流量",
-                entry=entry,
-            )
+            # 直接写入路径同样登记在途令牌，切换合并前会被排空。
+            with manager.write_ticket(entry):
+                outcome, _ = store.shards[entry].insert(
+                    event_id=event_id,
+                    artifact=artifact,
+                    byte_count=base + rng.randint(-50_000, 50_000),
+                    note="示例流量",
+                    entry=entry,
+                )
             created.append({"event_id": event_id, "entry": entry, "outcome": outcome})
         return jsonify({"ok": True, "created": created, "state": manager.snapshot()}), 201
 

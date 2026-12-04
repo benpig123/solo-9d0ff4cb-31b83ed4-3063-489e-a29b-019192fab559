@@ -95,6 +95,14 @@ docker compose down                 # 停止；数据保留在宿主机 ./data
   上报前还会跨两片做一次同 ID/同载荷检查；总量查询对两片（退役后只读保留库）的行
   按 `event_id` 去重（稳定取首见行），并报告 `duplicates_collapsed` 与载荷冲突。
   因此重放、切换期 redirect 与合并副本都不会重复计数。
+- **在途写入排空 + 读/移库屏障（本轮修复的两类漏计）**：每条上报在路由
+  决策的同一把状态锁内登记对应物理分片的“在途写令牌”，Web 层在事务
+  结束后释放；切换线程在合并前只排空**退役目标分片**的令牌（带中止感知
+  与 30s 兜底超时），保证“切流前已选中旧库、合并后才落账”的迟到写入
+  一定进入合并快照，且保留入口的上报不被旧库在途请求阻塞。总量/台账
+  查询持有共享读租约、`detach`/重置持有独占写租约，文件移走与跨片读取
+  互斥；`/api/state` 的分片统计也在读租约内，避免移库瞬间旧路径被
+  sqlite 新建为空库的状态抖动。
 - **未入账不计**：只有 SQLite 事务提交后接口才返回成功；短等超时返回 503 时不写任何行；
   合并在单事务内 `INSERT OR IGNORE … SELECT`，故障即回滚。
 - **失败恢复**：任何切换故障/中止都把 `coordinator.db` 中的路由模式置回 `dual`、
@@ -123,6 +131,33 @@ python scripts/self_test.py
 # 对已用 Docker Compose（或任意方式）启动的服务做在线交错/失败冒烟
 python scripts/self_test.py --base-url http://localhost:8000
 ```
+
+### 竞态漏计专项回归（迟到上报 / 查询撞移库 / 切流失败）
+
+```bash
+# 自托管：每个场景在临时目录拉起真实 python -m drill.server 子进程，
+# 含 SQLite 写锁停滞注入、数千次并发查询撞 detach、cutover 故障与真实重启
+python scripts/race_test.py
+```
+
+`scripts/race_test.py` 共 **86 项断言全部通过**（late-report 17 /
+query-detach 51 / cutover-failure 18），专门锁定两类漏计修复：
+
+1. **迟到上报排空**：用外部 `BEGIN IMMEDIATE` 写锁把一条已路由到旧库 A 的
+   上报卡在 INSERT 上，切换线程在合并前必须等待该在途写令牌；释放后断言
+   777B 随合并进入保留库，总量 1432/4 → 移库+真实重启后 1442/6，归档 A
+   含 base+late=877/2；A 请求在途期间保留入口 B 的上报 8~10ms 完成。
+2. **查询撞移库**：金丝雀事件全部先提交，4 个查询线程在 resume→merge→
+   detach 全程持续查询（单轮数千次、零短少），3 轮各含一次真实重启与重置。
+3. **切流提交故障**：`fail_stage=cutover`（合并已提交）下并发
+   redirect/wait/normal，断言回滚 dual、3170/5 全可查、物理分布与去重
+   折叠正确；随后恢复写入→再次退役成功（二次合并幂等）→移库→重启后
+   3219/7 不变。
+
+> 本轮加固还包括：上报路由与写入之间登记**在途写令牌**，切换合并前只
+> 排空退役目标分片（保留入口不被阻塞）；总量/台账查询持有**读租约**、
+> detach/reset 持有**写租约**，移库与查询互斥；修复演练页等待超时输入框
+> `min=50 step=100 value=4000` 的原生表单步长校验陷阱（改为 `step=50`）。
 
 覆盖的场景（最近一次运行：**73 项断言全部通过**）：
 
@@ -169,3 +204,27 @@ python scripts/self_test.py --base-url http://localhost:8000
 - 演练页使用 Flask 内置多线程服务器（定位为本地演练）；未引入 gunicorn/uWSGI 与鉴权，
   如需长期运行可在 compose 中覆盖 `command` 并自行加反向代理/认证。
 - 未做浏览器真机（Chrome/Firefox）视觉回归；页面逻辑由 jsdom 交互冒烟覆盖。
+
+## 本轮漏计修复与复测记录（2026-12-04）
+
+针对任务指出的两种漏计（移库撞查询漏片、切流前选中旧库的迟到上报回执成功却查不到），
+在 `drill/retirement.py`、`drill/web.py` 中加入**在途写令牌 + 合并前排空（只排目标片）**
+与**查询读租约 / 移库写租约屏障**，并修复演练页 `#wait-timeout` 的原生表单步长校验陷阱
+（`step=100`→`step=50`）；新增 `scripts/race_test.py`（86 项竞态断言）。
+
+在本交付环境内实际执行并通过：
+
+- `python scripts/self_test.py`：**73/73**（原有四场景含真实子进程重启，无回归）；
+- `python scripts/race_test.py`：**86/86**（迟到上报 17、查询撞移库 51、切流失败 18）；
+- 同一 `race_test.py` 对修复前 pristine HEAD 代码运行：late-report 场景 **5 项失败**
+  （迟到上报 500/漏并、保留入口 B 被锁竞争拖到 9.4s），证明测试对缺陷敏感；
+- 12 轮查询撞移库压力（每轮数百~数千次查询 + 重启/重置）：**0 短少、0 异常**；
+- 以与容器 `CMD` 相同的 `python -m drill.server` + Compose 同款环境变量与
+  `./data` 绑定目录在 :8000 实跑：原演练页 API 全流程（seed/上报/查询/暂停点/
+  1200ms 窗口交错/合并/重放/移库/重启核对）全部断言通过；`self_test --base-url`
+  在线冒烟 **9/9**；jsdom 31 加载真实页面与 `app.js` 完成 13 项点击冒烟、**0 页面脚本错误**；
+  `node --check app.js`、`py_compile` 均通过。
+
+本沙箱仍无 Docker CLI/daemon/socket 且非 root，故未实际执行
+`docker compose up --build`；等价验证方式与复现步骤、完整实测输出见
+[`RACE_FIX_REPORT.md`](RACE_FIX_REPORT.md)。

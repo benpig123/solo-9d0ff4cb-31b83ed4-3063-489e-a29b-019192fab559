@@ -84,7 +84,7 @@
               <span><b>默认短等</b>：切换中请求短暂等待切流结果，超时返回 503 可同 ID 重试</span>
             </label>
             <label class="radio"><input type="radio" name="policy" value="wait" />
-              <span><b>显式短等</b>：最多等待 <input type="number" id="wait-timeout" value="4000" min="50" max="30000" step="100" class="mini-input" /> ms，完成后按结果路由</span>
+              <span><b>显式短等</b>：最多等待 <input type="number" id="wait-timeout" value="4000" min="50" max="30000" step="50" class="mini-input" /> ms，完成后按结果路由</span>
             </label>
             <label class="radio"><input type="radio" name="policy" value="redirect" />
               <span><b>转到保留库</b>：切换窗口内立即把增量写入保留分片</span>

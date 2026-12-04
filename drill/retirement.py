@@ -27,11 +27,94 @@ import json
 import threading
 import time
 import uuid
-from typing import Any, Optional
+from contextlib import contextmanager
+from typing import Any, Iterator, Optional
 
 from .config import SHARD_NAMES, SHARD_LABELS, Config
 from .errors import NotFoundError, RetirementFault, RetirementStateError, SwitchBusy
 from .storage import Coordinator, ShardStore, now_iso
+
+
+class ReadWriteBarrier:
+    """读写屏障：总量/台账查询持有共享读租约；移库（detach）持有独占写租约。
+
+    保证“查询正在读某份分片时，该分片文件不会被移走”，反之移库进行中
+    新查询等移库完成后按新的路由模式读取保留库。读租约可被同线程重入
+    （``snapshot`` 可能在外层查询租约内被调用的防御性场景）。
+    """
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._readers: dict[int, int] = {}
+        self._writer = False
+
+    @contextmanager
+    def read(self) -> Iterator[None]:
+        me = threading.get_ident()
+        with self._cond:
+            if self._readers.get(me, 0) > 0:
+                self._readers[me] += 1
+            else:
+                while self._writer:
+                    self._cond.wait()
+                self._readers[me] = 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                count = self._readers.get(me, 0) - 1
+                if count <= 0:
+                    self._readers.pop(me, None)
+                    if not self._readers:
+                        self._cond.notify_all()
+                else:
+                    self._readers[me] = count
+
+    @contextmanager
+    def write(self) -> Iterator[None]:
+        with self._cond:
+            while self._writer or self._readers:
+                self._cond.wait()
+            self._writer = True
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._writer = False
+                self._cond.notify_all()
+
+
+class WriteTicket:
+    """一次上报对某个物理分片的在途写令牌。
+
+    令牌在路由决策（持有 ``RetirementManager.cond``）时登记，在上报事务
+    提交/失败后由 Web 层 ``release()``。切换线程在合并前只排空**退役
+    目标分片**上的令牌，从而把“切流前已选中旧库、合并后才落账”的迟到
+    写入纳入合并快照；保留入口的写令牌不参与排空，因此旧库请求未结束
+    时保留入口的新上报不会被阻塞。
+    """
+
+    __slots__ = ("manager", "shard", "_released")
+
+    def __init__(self, manager: "RetirementManager", shard: str) -> None:
+        self.manager = manager
+        self.shard = shard
+        self._released = False
+
+    def release(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        with self.manager.cond:
+            inflight = self.manager._inflight_writes
+            inflight[self.shard] = max(0, inflight.get(self.shard, 0) - 1)
+            self.manager.cond.notify_all()
+
+    def __enter__(self) -> "WriteTicket":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.release()
 
 
 class RetirementManager:
@@ -44,6 +127,32 @@ class RetirementManager:
         self.abort_events: dict[str, threading.Event] = {}
         self._workers: list[threading.Thread] = []
         self.boot_notes: list[str] = []
+        # 每个物理分片上“已完成路由决策但尚未结束写入”的上报数。
+        self._inflight_writes: dict[str, int] = {name: 0 for name in SHARD_NAMES}
+        # 查询读租约 vs 移库写租约的文件移动屏障。
+        self.rw = ReadWriteBarrier()
+
+    @contextmanager
+    def read_lease(self) -> Iterator[None]:
+        """总量/台账查询期间持有共享读租约，与 detach 移库互斥。"""
+        with self.rw.read():
+            yield
+
+    @contextmanager
+    def write_ticket(self, shard: str) -> Iterator[WriteTicket]:
+        """供绕过 route_report 的直接写入路径（如 seed）登记在途令牌。"""
+        with self.cond:
+            self._inflight_writes[shard] = self._inflight_writes.get(shard, 0) + 1
+            ticket = WriteTicket(self, shard)
+        try:
+            yield ticket
+        finally:
+            ticket.release()
+
+    def _acquire_ticket_locked(self, shard: str) -> WriteTicket:
+        """调用方必须持有 ``self.cond``。"""
+        self._inflight_writes[shard] = self._inflight_writes.get(shard, 0) + 1
+        return WriteTicket(self, shard)
 
     # ------------------------------------------------------------------ boot
     def bootstrap(self) -> None:
@@ -87,10 +196,14 @@ class RetirementManager:
         entry: str,
         policy: str = "normal",
         wait_timeout_ms: Optional[int] = None,
-    ) -> tuple[str, dict[str, Any]]:
+    ) -> tuple[str, dict[str, Any], WriteTicket]:
         """决定一条上报写入哪个物理分片。
 
-        返回 ``(shard_name, route_meta)``；短等超时抛 :class:`SwitchBusy`。
+        返回 ``(shard_name, route_meta, ticket)``；``ticket`` 必须在写入
+        事务结束（提交或失败）后调用 ``release()``。令牌与路由决策在同一
+        把 ``cond`` 临界区内登记，因此切换线程的排空屏障不会漏掉任何
+        “先选中旧库、写入尚未落账”的上报。短等超时抛 :class:`SwitchBusy`
+        （此时不发令牌、未入账）。
         """
         if entry not in SHARD_NAMES:
             from .errors import ValidationError
@@ -110,40 +223,47 @@ class RetirementManager:
             mode = self.coord.get_kv("routing_mode", "dual")
 
             if mode == "dual":
+                ticket = self._acquire_ticket_locked(entry)
                 return entry, {
                     "route": "home",
                     "mode": "dual",
                     "message": "双分片运行中，写入本入口对应的分片库",
-                }
+                }, ticket
 
             if mode == "retired":
                 retained = self.coord.get_kv("retained_shard")
                 if retained not in SHARD_NAMES:  # 防御：状态损坏时回到本入口
-                    return entry, {"route": "home", "mode": "retired?"}
+                    ticket = self._acquire_ticket_locked(entry)
+                    return entry, {"route": "home", "mode": "retired?"}, ticket
+                ticket = self._acquire_ticket_locked(retained)
                 return retained, {
                     "route": "all_to_retained",
                     "mode": "retired",
                     "message": f"退役已生效，入口 {entry} 的上报转入保留库 {retained}",
-                }
+                }, ticket
 
             # mode == switching
             op = self._active_op_locked()
             target = op["target"] if op else None
             retained = op["retained"] if op else self.coord.get_kv("retained_shard")
             if entry != target or target is None:
+                # 保留入口：写本库。其令牌计入保留分片，切换排空只等目标分片，
+                # 所以旧库请求在途不会阻塞保留入口的新上报。
+                ticket = self._acquire_ticket_locked(entry)
                 return entry, {
                     "route": "home",
                     "mode": "switching",
                     "message": "切换期间保留入口照常写本库",
-                }
+                }, ticket
 
             # 发往“正在退役的入口”
             if policy == "redirect":
+                ticket = self._acquire_ticket_locked(retained)  # type: ignore[arg-type]
                 return retained, {
                     "route": "redirect_to_retained",
                     "mode": "switching",
                     "message": f"切换窗口：上报立即转到保留库 {retained}",
-                }
+                }, ticket
 
             if policy == "normal":
                 # 默认策略也做一次短等，给切换一个完成窗口；超时则明确 503。
@@ -159,19 +279,21 @@ class RetirementManager:
             final_mode = self.coord.get_kv("routing_mode", "dual")
             if final_mode == "retired":
                 ret = self.coord.get_kv("retained_shard", retained)
+                ticket = self._acquire_ticket_locked(ret)  # type: ignore[arg-type]
                 return ret, {
                     "route": "waited_then_retained",
                     "mode": "retired",
                     "waited_ms": timeout_ms,
                     "message": f"短等后切换成功，上报写入保留库 {ret}",
-                }
+                }, ticket
             # 切换失败回滚 -> 双分片恢复，改投本入口库
+            ticket = self._acquire_ticket_locked(entry)
             return entry, {
                 "route": "waited_then_restored_home",
                 "mode": "dual",
                 "waited_ms": timeout_ms,
                 "message": "短等后切换失败并回滚双分片，上报改回本入口库",
-            }
+            }, ticket
 
     def _active_op_locked(self) -> Optional[dict[str, Any]]:
         active_id = self.coord.get_kv("active_op_id", "") or ""
@@ -312,7 +434,10 @@ class RetirementManager:
             if self.coord.get_kv("routing_mode") != "retired":
                 raise RetirementStateError("路由模式不是 retired，不能移走分片")
             target = op["target"]
-            moved = self.store.detach_shard(target, self.config.archive_dir)
+            # 独占写租约：等所有正在进行的总量/台账查询读完分片后再移文件，
+            # 避免“查询刚读完一片、另一片正被移走”导致的漏读/空库重建。
+            with self.rw.write():
+                moved = self.store.detach_shard(target, self.config.archive_dir)
             detail = dict(op.get("detail") or {})
             detail["detached"] = {"at": now_iso(), "files": moved}
             self.coord.update_op(
@@ -335,10 +460,13 @@ class RetirementManager:
                 raise RetirementStateError(
                     f"存在进行中的退役操作 {active['id']}，请先结束后再重置"
                 )
-            self.store.reset_files()
+            # 与查询读租约互斥，避免重置删文件时查询读到半截状态。
+            with self.rw.write():
+                self.store.reset_files()
             self.coord._init_schema()  # 重新建表（文件已删）
             self.coord.set_kv("routing_mode", "dual")
             self.coord.set_kv("active_op_id", "")
+            self._inflight_writes = {name: 0 for name in SHARD_NAMES}
             self.abort_events.clear()
             self.cond.notify_all()
 
@@ -366,6 +494,27 @@ class RetirementManager:
             self._rollback_locked(op_id, error)
         self.abort_events.pop(op_id, None)
 
+    def _drain_target_writes(self, target: str, op_id: str, timeout_s: float = 30.0) -> None:
+        """合并前排空目标分片上“已路由、未提交完”的上报令牌。
+
+        这些请求在路由时看到的是 dual/暂停态并被决定写旧库；若不等待，
+        它们可能在合并的 ``SELECT`` 快照之后才提交进旧库，导致合并副本
+        漏行、切流后只读保留库时“回执成功却查不到”。只等待**目标分片**
+        的令牌：保留入口的在途写入不影响合并源，也不会被这里阻塞。
+        """
+        event = self.abort_events.get(op_id)
+        deadline = time.monotonic() + timeout_s
+        with self.cond:
+            while self._inflight_writes.get(target, 0) > 0:
+                if event is not None and event.is_set():
+                    raise RetirementFault("收到中止请求：在途旧库上报排空期间中止，恢复双分片读写")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RetirementFault(
+                        f"等待退役分片 {target} 的在途上报提交超时，为避免漏计已中止并回滚双分片"
+                    )
+                self.cond.wait(timeout=min(0.1, max(0.0, remaining)))
+
     def _run_switch(
         self, op_id: str, delay_ms: int, inject_failure: bool, fail_stage: str
     ) -> None:
@@ -382,6 +531,13 @@ class RetirementManager:
                 raise RetirementFault("收到中止请求：切换窗口中止，恢复双分片读写")
             if inject_failure and fail_stage == "drain":
                 raise RetirementFault("注入故障：切换窗口中断（模拟下载进程连接异常）")
+
+            op = self.coord.get_op(op_id)
+            assert op is not None
+
+            # 1.5) 排空在途的目标旧库写入令牌（路由已决定写旧库、事务尚未
+            #      提交的迟到上报），确保下面的合并快照包含每一笔已确认增量。
+            self._drain_target_writes(op["target"], op_id)
 
             # 2) 合并：目标库 -> 保留库，单事务、幂等。
             #    ShardDB.merge_from(src) 把 src 的行合并进 self（保留库）。
@@ -438,22 +594,25 @@ class RetirementManager:
         retained = self.coord.get_kv("retained_shard")
 
         shards: list[dict[str, Any]] = []
-        for name in SHARD_NAMES:
-            shard = self.store.shards[name]
-            stats = shard.stats()
-            status = "active"
-            if mode == "retired" and name == retired_target:
-                status = "retired_detached" if not stats["exists"] else "retired_pending_detach"
-            elif mode == "switching" and active is not None and name == active["target"]:
-                status = "switching_target"
-            shards.append(
-                {
-                    "name": name,
-                    "label": SHARD_LABELS[name],
-                    "status": status,
-                    **stats,
-                }
-            )
+        # 与 detach 移库互斥：避免在文件被移走的瞬间对旧路径做 stats 而
+        # 触发 sqlite 新建空库，造成“已移走”状态抖动。
+        with self.rw.read():
+            for name in SHARD_NAMES:
+                shard = self.store.shards[name]
+                stats = shard.stats()
+                status = "active"
+                if mode == "retired" and name == retired_target:
+                    status = "retired_detached" if not stats["exists"] else "retired_pending_detach"
+                elif mode == "switching" and active is not None and name == active["target"]:
+                    status = "switching_target"
+                shards.append(
+                    {
+                        "name": name,
+                        "label": SHARD_LABELS[name],
+                        "status": status,
+                        **stats,
+                    }
+                )
 
         return {
             "ok": True,
