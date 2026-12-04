@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CI 制品计量 · 双 SQLite 分片退役演练台</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">CI</div>
+      <div>
+        <h1>CI 制品字节计量 · 分片退役演练台</h1>
+        <p class="subtitle">两个下载进程 → 两份 SQLite 库；上报增量 · 查询累计 · 暂停检查点 · 切换/故障回滚 · 退役移库重启</p>
+      </div>
+    </div>
+    <div class="topbar-meta">
+      <div id="mode-badge" class="mode-badge mode-dual">
+        <span class="dot"></span><span id="mode-text">加载中…</span>
+      </div>
+      <div class="meta-line" id="data-dir-line" title="服务端数据目录">data_dir: —</div>
+      <div class="meta-line"><span id="health-dot" class="health-dot"></span> <span id="health-text">health</span></div>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- 分片状态卡片 -->
+    <section class="shard-row" id="shard-row">
+      <article class="card shard-card" id="shard-card-a" data-shard="a">
+        <header><h2>入口 A</h2><span class="shard-file">shard_a.db</span></header>
+        <p class="shard-desc">下载进程 1 的字节增量库</p>
+        <div class="shard-stats">
+          <div><span class="stat-label">已入账事件</span><strong id="a-events">–</strong></div>
+          <div><span class="stat-label">库内字节合计</span><strong id="a-bytes">–</strong></div>
+          <div><span class="stat-label">文件大小</span><strong id="a-filesize">–</strong></div>
+        </div>
+        <div class="shard-status" id="a-status">状态未知</div>
+      </article>
+      <article class="card shard-card" id="shard-card-b" data-shard="b">
+        <header><h2>入口 B</h2><span class="shard-file">shard_b.db</span></header>
+        <p class="shard-desc">下载进程 2 的字节增量库</p>
+        <div class="shard-stats">
+          <div><span class="stat-label">已入账事件</span><strong id="b-events">–</strong></div>
+          <div><span class="stat-label">库内字节合计</span><strong id="b-bytes">–</strong></div>
+          <div><span class="stat-label">文件大小</span><strong id="b-filesize">–</strong></div>
+        </div>
+        <div class="shard-status" id="b-status">状态未知</div>
+      </article>
+    </section>
+
+    <!-- 上报 + 查询 -->
+    <section class="grid-2">
+      <article class="card">
+        <div class="card-head">
+          <h2>① 上报字节增量</h2>
+          <button class="btn btn-ghost btn-sm" id="btn-gen-event" type="button" title="生成新的 event_id">🎲 新事件 ID</button>
+        </div>
+        <form id="report-form" class="form">
+          <label>上报入口（对应一份分片库）
+            <select name="entry" id="report-entry">
+              <option value="a">入口 A · 写入 shard_a.db（下载进程 1）</option>
+              <option value="b">入口 B · 写入 shard_b.db（下载进程 2）</option>
+            </select>
+          </label>
+          <label>CI 制品名
+            <input name="artifact" id="report-artifact" list="artifact-list" placeholder="例如 ci-build-1024/app.tar.gz" required />
+            <datalist id="artifact-list"></datalist>
+          </label>
+          <div class="form-row">
+            <label>字节增量 (bytes)
+              <input name="bytes" id="report-bytes" type="number" min="0" step="1" value="1048576" required />
+            </label>
+            <label>事件 ID（幂等键）
+              <input name="event_id" id="report-event-id" placeholder="evt_…（留空自动生成）" />
+            </label>
+          </div>
+          <label>备注（可选）
+            <input name="note" id="report-note" maxlength="200" placeholder="例如 重试/交错演练" />
+          </label>
+          <fieldset class="policy-box">
+            <legend>切换时路由策略（仅切换窗口生效）</legend>
+            <label class="radio"><input type="radio" name="policy" value="normal" checked />
+              <span><b>默认短等</b>：切换中请求短暂等待切流结果，超时返回 503 可同 ID 重试</span>
+            </label>
+            <label class="radio"><input type="radio" name="policy" value="wait" />
+              <span><b>显式短等</b>：最多等待 <input type="number" id="wait-timeout" value="4000" min="50" max="30000" step="100" class="mini-input" /> ms，完成后按结果路由</span>
+            </label>
+            <label class="radio"><input type="radio" name="policy" value="redirect" />
+              <span><b>转到保留库</b>：切换窗口内立即把增量写入保留分片</span>
+            </label>
+          </fieldset>
+          <div class="form-actions">
+            <button class="btn btn-primary" type="submit">上报增量</button>
+            <button class="btn btn-ghost" type="button" id="btn-seed">生成示例流量</button>
+            <button class="btn btn-danger-ghost" type="button" id="btn-reset">重置演练数据</button>
+          </div>
+        </form>
+        <div id="report-result" class="result-box muted">尚未上报。只有事务提交后的增量才会计入总量；相同 event_id 重放不会重复计数。</div>
+      </article>
+
+      <article class="card">
+        <div class="card-head"><h2>② 查询指定制品累计总量</h2></div>
+        <form id="query-form" class="form inline-form">
+          <input id="query-artifact" list="artifact-list" placeholder="输入或选择制品名，留空查全部" />
+          <button class="btn btn-primary" type="submit">查询</button>
+        </form>
+        <div id="query-result" class="result-box muted">输入制品名后点击查询。总量对跨分片 event_id 去重：已入账增量只计一次，未入账不计。</div>
+        <h3 class="section-title">全部制品累计（去重后权威值）</h3>
+        <div class="table-wrap">
+          <table class="data-table" id="totals-table">
+            <thead><tr><th>制品</th><th class="num">累计字节</th><th class="num">事件数</th><th>入口 A 贡献</th><th>入口 B 贡献</th></tr></thead>
+            <tbody><tr><td colspan="5" class="muted">加载中…</td></tr></tbody>
+          </table>
+        </div>
+        <div id="dedup-note" class="dedup-note"></div>
+      </article>
+    </section>
+
+    <!-- 退役编排 -->
+    <section class="card retire-card">
+      <div class="card-head">
+        <h2>③ 退役指定分片（演练值班员操作）</h2>
+        <span class="hint">流程：开始退役 → 停在生效前暂停点（可查询/上报）→ 继续切换 或 模拟失败 → 成功后移走退役库并重启</span>
+      </div>
+
+      <div class="retire-start">
+        <div class="target-pick">
+          <span class="pick-label">要撤下的分片：</span>
+          <label class="pick-option"><input type="radio" name="retire-target" value="a" checked /> <b>退役 A（shard_a.db / 进程 1）</b>，保留 B</label>
+          <label class="pick-option"><input type="radio" name="retire-target" value="b" /> <b>退役 B（shard_b.db / 进程 2）</b>，保留 A</label>
+        </div>
+        <button class="btn btn-warn" id="btn-retire-start" type="button">开始退役（停在生效前检查点）</button>
+      </div>
+
+      <div id="op-panel"></div>
+
+      <details class="ops-history" open>
+        <summary>退役操作记录（含失败原因与合并/移库明细）</summary>
+        <div class="table-wrap">
+          <table class="data-table" id="ops-table">
+            <thead><tr><th>操作</th><th>目标→保留</th><th>阶段</th><th>时间 (UTC)</th><th>说明 / 明细</th></tr></thead>
+            <tbody><tr><td colspan="5" class="muted">暂无退役操作</td></tr></tbody>
+          </table>
+        </div>
+      </details>
+
+      <div class="restart-hint">
+        <b>退役成功后的重启验证（Docker Compose）：</b>
+        <code>docker compose restart drill</code>（或 <code>docker compose down &amp;&amp; docker compose up -d</code>）。
+        数据通过 <code>./data:/data</code> 卷持久化；重启后本页会自动重新拉取状态，
+        应看到模式为 <span class="tag tag-retired">retired</span>、退役库已归档到 <code>data/retired/</code>，
+        且总量完整、两个入口仍可继续上报（全部转入保留库）。
+      </div>
+    </section>
+
+    <!-- 台账 + 客户端日志 -->
+    <section class="grid-2">
+      <article class="card">
+        <div class="card-head"><h2>④ 已入账增量台账（最近 40 条）</h2><button class="btn btn-ghost btn-sm" id="btn-refresh-ledger" type="button">刷新</button></div>
+        <div class="table-wrap ledger-wrap">
+          <table class="data-table" id="ledger-table">
+            <thead><tr><th>入账时间 UTC</th><th>入口</th><th>物理库</th><th>制品</th><th class="num">字节</th><th>event_id</th></tr></thead>
+            <tbody><tr><td colspan="6" class="muted">加载中…</td></tr></tbody>
+          </table>
+        </div>
+      </article>
+      <article class="card">
+        <div class="card-head"><h2>演练操作日志</h2><button class="btn btn-ghost btn-sm" id="btn-clear-log" type="button">清空</button></div>
+        <ul class="client-log" id="client-log"></ul>
+      </article>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span>Flask + SQLite + Docker Compose 本地演练 · 所有数据仅存于 ./data（容器内 /data）</span>
+    <span id="footer-time"></span>
+  </footer>
+
+  <div id="toast-wrap" class="toast-wrap"></div>
+
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

@@ -1,0 +1,31 @@
+# CI 制品字节计量 · 双 SQLite 分片退役演练台
+# 启动：docker compose up --build -d
+# 页面：http://localhost:8000
+# 停止：docker compose down        （数据保留在 ./data）
+# 重启验证退役持久化：docker compose restart drill
+services:
+  drill:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ci-shard-retire-drill:1.0.0
+    container_name: ci-shard-retire-drill
+    ports:
+      - "8000:8000"
+    environment:
+      DRILL_DATA_DIR: /data
+      DRILL_HOST: 0.0.0.0
+      DRILL_PORT: "8000"
+      # 切换窗口时长：便于在页面/自测中制造上报与切换的交错
+      DRILL_SWITCH_DELAY_MS: "1200"
+      DRILL_WAIT_TIMEOUT_MS: "4000"
+    volumes:
+      # 绑定宿主机 ./data：两份 shard_*.db、coordinator.db、retired/ 移库归档
+      - ./data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3).status==200 else 1)"]
+      interval: 5s
+      timeout: 3s
+      start_period: 8s
+      retries: 10

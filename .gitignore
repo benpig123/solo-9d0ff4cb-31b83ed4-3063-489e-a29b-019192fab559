@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 运行期演练数据（保留 .gitkeep）
+/data/*
+!/data/.gitkeep
+!/data/retired/
+/data/retired/*
+!/data/retired/.gitkeep
+
+# 日志与系统文件
+*.log
+.DS_Store
+
+# 编辑器
+.vscode/
+.idea/

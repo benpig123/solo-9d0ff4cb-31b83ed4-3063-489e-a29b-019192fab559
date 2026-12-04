@@ -1,0 +1,13 @@
+.git
+.gitignore
+data/*
+!data/.gitkeep
+!data/retired
+!data/retired/.gitkeep
+__pycache__/
+*.pyc
+.venv/
+venv/
+/tmp/
+*.log
+.DS_Store
